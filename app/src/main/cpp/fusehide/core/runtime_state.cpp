@@ -1579,6 +1579,11 @@ void LogPfLookupPostfilterDiag(fuse_req_t req, uint32_t uid, uint64_t parent, ui
     const uint64_t rootParent = CurrentRootParentInode();
     const auto trackedParentPath = LookupTrackedPathForInode(parent);
     const bool trackedSubtree = testUid && parent != 0 && IsTrackedHiddenSubtreeInode(uid, parent);
+    size_t trackedCount = 0;
+    if (const auto tracking = TrackingForToken(token)) {
+        std::lock_guard<std::mutex> lock(tracking->mutex);
+        trackedCount = tracking->inodeToPath.size();
+    }
 
     std::string otherSessionInfo = "(none)";
     if (!trackedParentPath.has_value() && parent != 0) {
@@ -1655,14 +1660,15 @@ void LogPfLookupPostfilterDiag(fuse_req_t req, uint32_t uid, uint64_t parent, ui
         priority, "FUSE",
         "pf_lookup_diag req=%p uid=%u hidden=%d err_in=%u session_se=%p session_gen=%llu "
         "parent_ino=0x%llx root_ino=0x%llx tracked_parent_path=%s other_session=%s "
-        "tracked_subtree=%d name=%s child_path=%s classification=%s reason=%s",
+        "tracked_subtree=%d tracked_count=%zu tracked_max=%zu name=%s child_path=%s "
+        "classification=%s reason=%s",
         req, static_cast<unsigned>(uid), hidden ? 1 : 0, error_in, token.se,
         static_cast<unsigned long long>(token.generation),
         static_cast<unsigned long long>(parent), static_cast<unsigned long long>(rootParent),
         trackedParentPath ? DebugPreview(*trackedParentPath).c_str() : "(missing)",
-        DebugPreview(otherSessionInfo).c_str(), trackedSubtree ? 1 : 0,
-        name ? DebugPreview(name).c_str() : "(null)", childPathPreview.c_str(), classification,
-        reason);
+        DebugPreview(otherSessionInfo).c_str(), trackedSubtree ? 1 : 0, trackedCount,
+        kMaxTrackedPathEntries, name ? DebugPreview(name).c_str() : "(null)",
+        childPathPreview.c_str(), classification, reason);
 }
 
 bool IsHiddenLookupCacheTarget(uint32_t uid, uint64_t parent, const char* name) {
@@ -2138,6 +2144,7 @@ void RememberTrackedPathForInode(SessionToken token, uint64_t ino, std::string_v
     const bool visibleRoot = IsVisibleStorageRootPath(path);
     const bool eligible =
         visibleRoot || (MayParticipateInHidePolicy(path) && IsProtectedTrackedPath(path));
+    const bool criticalParent = eligible && IsParentOfExactHiddenTargetPath(path);
     const auto state = TrackingForToken(token);
     if (!state)
         return;
@@ -2147,6 +2154,8 @@ void RememberTrackedPathForInode(SessionToken token, uint64_t ino, std::string_v
     inode_tracking::UpdateResult update;
     size_t prunedMarks = 0;
     size_t prunedRecent = 0;
+    size_t trackedSize = 0;
+    bool hitTrackedLimit = false;
     bool ignoredVisible = false;
     {
         std::lock_guard<std::mutex> lock(state->mutex);
@@ -2163,8 +2172,12 @@ void RememberTrackedPathForInode(SessionToken token, uint64_t ino, std::string_v
             }
         }
         const bool alreadyTracked = state->inodeToPath.contains(ino);
+        trackedSize = state->inodeToPath.size();
+        hitTrackedLimit =
+            eligible && !alreadyTracked && trackedSize >= kMaxTrackedPathEntries;
         const bool allowNew =
-            eligible && (alreadyTracked || state->inodeToPath.size() < kMaxTrackedPathEntries);
+            eligible &&
+            (alreadyTracked || trackedSize < kMaxTrackedPathEntries || criticalParent);
         const auto forgetMarks = [&](uint64_t oldIno) {
             prunedMarks += RetireInodeStateLocked(*state, oldIno);
         };
@@ -2208,6 +2221,15 @@ void RememberTrackedPathForInode(SessionToken token, uint64_t ino, std::string_v
                 state->deferredEntries.erase(pending);
             }
             deferredInode = state->deferredInodes.erase(ino) != 0;
+        }
+    }
+    if (hitTrackedLimit) {
+        static std::atomic<int> limitSampled{0};
+        if (ShouldDebugLogLimited(limitSampled, 64)) {
+            DebugLogPrint(5, "Runtime",
+                          "hide-diag inode_path_limit_hit ino=0x%llx size=%zu max=%zu path=%s",
+                          static_cast<unsigned long long>(ino), trackedSize,
+                          kMaxTrackedPathEntries, DebugPreview(path).c_str());
         }
     }
     if (DebugLoggingEnabled()) {

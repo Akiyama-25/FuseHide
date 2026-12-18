@@ -31,6 +31,24 @@ bool ShouldHideLowerFsPath(std::string_view pathView) {
     return uid != 0 && IsHiddenPathClassification(ClassifyHiddenPath(uid, pathView));
 }
 
+std::string_view ExtractDirectParentPath(std::string_view pathView) {
+    while (pathView.size() > 1 && pathView.back() == '/') {
+        pathView.remove_suffix(1);
+    }
+    if (pathView.size() < 2 || pathView.front() != '/') {
+        return {};
+    }
+    const size_t slash = pathView.rfind('/');
+    if (slash == std::string_view::npos || slash == 0) {
+        return {};
+    }
+    const std::string_view childName = pathView.substr(slash + 1);
+    if (childName.empty() || childName == "." || childName == "..") {
+        return {};
+    }
+    return pathView.substr(0, slash);
+}
+
 }  // namespace
 
 // lstat is the path-based source of truth used by pf_getattr and by some enumeration paths. This is
@@ -110,6 +128,28 @@ extern "C" int WrappedLstat(const char* path, struct stat* st) {
 
 extern "C" int WrappedStat(const char* path, struct stat* st) {
     const std::string_view pathView = path != nullptr ? std::string_view(path) : std::string_view();
+    if (gInPfReaddirPostfilter && gPfReaddirIno != 0 && !pathView.empty()) {
+        thread_local uint64_t lastSeededReq = 0;
+        thread_local uint64_t lastSeededIno = 0;
+        const bool alreadySeeded =
+            gCurrentReaddirReqUnique != 0 && lastSeededReq == gCurrentReaddirReqUnique &&
+            lastSeededIno == gPfReaddirIno;
+        if (!alreadySeeded) {
+            const std::string_view parentPath = ExtractDirectParentPath(pathView);
+            if (!parentPath.empty()) {
+                const int savedErrno = errno;
+                RememberTrackedPathForInode(gPfReaddirIno, parentPath, true);
+                lastSeededReq = gCurrentReaddirReqUnique;
+                lastSeededIno = gPfReaddirIno;
+                DebugLogPrint(4, "FUSE",
+                              "seed parent from readdir stat uid=%u ino=0x%llx path=%s",
+                              static_cast<unsigned>(gPfReaddirUid),
+                              static_cast<unsigned long long>(gPfReaddirIno),
+                              DebugPreview(parentPath).c_str());
+                errno = savedErrno;
+            }
+        }
+    }
     if (gInPfReaddirPostfilter &&
         IsHiddenPathClassification(ClassifyHiddenPath(gPfReaddirUid, pathView))) {
         DebugLogPrint(4, "FUSE", "hide readdir stat uid=%u path=%s",
