@@ -16,7 +16,7 @@ name: Android CI
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [ "main", "debug/obb-lookup-diag" ]
     paths-ignore:
       - 'README*.md'
   pull_request:
